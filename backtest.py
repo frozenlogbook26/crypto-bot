@@ -11,19 +11,74 @@ COINS = [
 ]
 
 TEST_DAYS = 365
-WARMUP_DAYS = 45
+WARMUP_DAYS = 55
 INITIAL_EQUITY = 1000.0
 RISK_PER_TRADE = 0.01
-MAX_OPEN_POSITIONS = 3
-COOLDOWN_HOURS = 6
+MAX_OPEN_POSITIONS = 2
 KILL_CONSEC_LOSSES = 3
 KILL_DAILY_DD = -0.03
 KILL_PAUSE_HOURS = 24
-SLIPPAGE_SIDE = 0.0002
+FEE_SIDE = 0.00055        # Bybit USDT Perp (0.11% на круг)
+SLIPPAGE_SIDE = 0.0002    # 0.04% проскальзывание на круг
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 USE_FALLBACK_ONLY = False
 DATA_SOURCE_USED = "Bybit"
+
+STRATEGIES = [
+    {
+        "id": "A",
+        "name": "A: Пробой 1H (Donchian + BTC)",
+        "sig_col": "sig_A",
+        "score_col": "score_A",
+        "atr_col": "atr",
+        "sl_mult": 2.5,
+        "trail_mult": 2.8,
+        "trail_start_r": 1.5,
+        "be_start_r": 2.0,
+        "tp_r": 6.0,
+        "cooldown_h": 8,
+    },
+    {
+        "id": "B",
+        "name": "B: Тренд-пробой 4H (Мало шума)",
+        "sig_col": "sig_B",
+        "score_col": "score_B",
+        "atr_col": "atr_4h",
+        "sl_mult": 2.2,
+        "trail_mult": 2.6,
+        "trail_start_r": 1.5,
+        "be_start_r": 2.2,
+        "tp_r": 6.5,
+        "cooldown_h": 12,
+    },
+    {
+        "id": "C",
+        "name": "C: Откат 1H v2 (Фильтр BTC)",
+        "sig_col": "sig_C",
+        "score_col": "score_C",
+        "atr_col": "atr",
+        "sl_mult": 2.5,
+        "trail_mult": 2.5,
+        "trail_start_r": 1.8,
+        "be_start_r": 2.0,
+        "tp_r": 5.0,
+        "cooldown_h": 8,
+    },
+    {
+        "id": "D",
+        "name": "D: Отскок 1H (BB + RSI)",
+        "sig_col": "sig_D",
+        "score_col": "score_D",
+        "atr_col": "atr",
+        "sl_mult": 2.0,
+        "trail_mult": 0.0,
+        "trail_start_r": 99.0,
+        "be_start_r": 1.5,
+        "tp_r": 2.8,
+        "cooldown_h": 8,
+    },
+]
 
 
 class GeoBlockedError(Exception):
@@ -48,7 +103,7 @@ def fetch_bybit_1h(symbol, start_ms, end_ms):
         r.raise_for_status()
         payload = r.json()
         if payload.get("retCode") != 0:
-            raise RuntimeError(f"Bybit retCode {payload.get('retCode')}: {payload.get('retMsg')}")
+            raise RuntimeError(f"Bybit retCode {payload.get('retCode')}")
         rows = payload.get("result", {}).get("list", [])
         if not rows:
             break
@@ -57,7 +112,7 @@ def fetch_bybit_1h(symbol, start_ms, end_ms):
         if oldest_ts <= start_ms or len(rows) < 2:
             break
         cur_end = oldest_ts - 1
-        time.sleep(0.08)
+        time.sleep(0.06)
 
     if not rows_all:
         return pd.DataFrame()
@@ -87,7 +142,7 @@ def fetch_binance_vision_1h(symbol, start_ms, end_ms):
         if last_ts >= end_ms or len(rows) < 1000:
             break
         cur_start = last_ts + 3600_000
-        time.sleep(0.08)
+        time.sleep(0.06)
 
     if not rows_all:
         return pd.DataFrame()
@@ -104,21 +159,21 @@ def download_coin(symbol, start_ms, end_ms):
             df = fetch_bybit_1h(symbol, start_ms, end_ms)
             DATA_SOURCE_USED = "Bybit (USDT Perp)"
         except Exception as e:
-            print(f"[INFO] Bybit недоступен с IP сервера ({e}) -> переключаюсь на data-api.binance.vision")
+            print(f"[INFO] Bybit недоступен ({e}) -> data-api.binance.vision")
             USE_FALLBACK_ONLY = True
 
     if USE_FALLBACK_ONLY or df.empty:
         df = fetch_binance_vision_1h(symbol, start_ms, end_ms)
-        DATA_SOURCE_USED = "Binance Vision (зеркало котировок, комиссии Bybit)"
+        DATA_SOURCE_USED = "Binance Vision (комиссии Bybit 0.11%)"
 
     if df.empty:
-        raise RuntimeError(f"Не удалось скачать свечи для {symbol}")
+        raise RuntimeError(f"Нет данных для {symbol}")
 
     df["ts"] = df["ts"].astype(np.int64)
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = df[col].astype(float)
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
-    df = df.iloc[:-1].copy()  # строго отбрасываем текущую незакрытую свечу
+    df = df.iloc[:-1].copy()
     df.index = pd.to_datetime(df["ts"], unit="ms", utc=True)
     return df[["open", "high", "low", "close", "volume"]]
 
@@ -156,7 +211,19 @@ def calc_rsi(series, period=14):
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def prepare_indicators(df):
+def build_btc_regime(btc_df):
+    b4 = btc_df.resample("4h", label="right", closed="left").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    ).dropna()
+    b4["btc_close_4h"] = b4["close"]
+    b4["btc_ema20_4h"] = b4["close"].ewm(span=20, adjust=False).mean()
+    b4["btc_ema50_4h"] = b4["close"].ewm(span=50, adjust=False).mean()
+    b4["btc_ema100_4h"] = b4["close"].ewm(span=100, adjust=False).mean()
+    b4["btc_ema200_4h"] = b4["close"].ewm(span=200, adjust=False).mean()
+    return b4[["btc_close_4h", "btc_ema20_4h", "btc_ema50_4h", "btc_ema100_4h", "btc_ema200_4h"]]
+
+
+def prepare_indicators(df, btc_4h):
     d = df.copy()
     d["ema20"] = d["close"].ewm(span=20, adjust=False).mean()
     d["ema50"] = d["close"].ewm(span=50, adjust=False).mean()
@@ -165,85 +232,176 @@ def prepare_indicators(df):
     d["rsi"] = calc_rsi(d["close"], 14)
     d["vol_sma"] = d["volume"].rolling(20).mean()
 
-    # Старший таймфрейм 4H строго без заглядывания в будущее
+    sma20 = d["close"].rolling(20).mean()
+    std20 = d["close"].rolling(20).std()
+    bb_up = sma20 + 2.0 * std20
+    bb_dn = sma20 - 2.0 * std20
+
+    # 4H свечи строго без заглядывания в будущее
     df4 = d.resample("4h", label="right", closed="left").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
     ).dropna()
+    df4["ema20_4h"] = df4["close"].ewm(span=20, adjust=False).mean()
     df4["ema50_4h"] = df4["close"].ewm(span=50, adjust=False).mean()
     df4["ema200_4h"] = df4["close"].ewm(span=200, adjust=False).mean()
     df4["adx_4h"] = calc_adx(df4, 14)
-    df4["ema50_slope"] = df4["ema50_4h"] - df4["ema50_4h"].shift(3)
+    df4["atr_4h"] = calc_atr(df4, 14)
+    df4["hi20_4h"] = df4["high"].shift(1).rolling(20).max()
+    df4["lo20_4h"] = df4["low"].shift(1).rolling(20).min()
+    df4["vol_sma_4h"] = df4["volume"].rolling(20).mean()
 
     close_times = d.index + pd.Timedelta(hours=1)
-    aligned4 = df4[["close", "ema50_4h", "ema200_4h", "adx_4h", "ema50_slope"]].reindex(
-        close_times, method="ffill"
-    )
+    aligned4 = df4[
+        ["close", "volume", "ema20_4h", "ema50_4h", "ema200_4h",
+         "adx_4h", "atr_4h", "hi20_4h", "lo20_4h", "vol_sma_4h"]
+    ].reindex(close_times, method="ffill")
     aligned4.index = d.index
-    aligned4 = aligned4.rename(columns={"close": "close_4h"})
-    d = d.join(aligned4)
+    aligned4 = aligned4.rename(columns={"close": "close_4h", "volume": "vol_4h"})
 
+    aligned_btc = btc_4h.reindex(close_times, method="ffill")
+    aligned_btc.index = d.index
+
+    d = d.join(aligned4).join(aligned_btc)
+
+    atr_pct = d["atr"] / d["close"].replace(0, np.nan)
+    atr_ok = (atr_pct >= 0.003) & (atr_pct <= 0.045)
+    vol_ratio = (d["volume"] / d["vol_sma"].replace(0, np.nan)).fillna(0.0)
+    vol_ratio_4h = (d["vol_4h"] / d["vol_sma_4h"].replace(0, np.nan)).fillna(0.0)
+    body_ratio = (d["close"] - d["open"]).abs() / (d["high"] - d["low"]).replace(0, np.nan)
+
+    # --- СТРАТЕГИЯ A: 1H Donchian Пробой (36ч) + тренд 4H + фильтр BTC ---
+    hi36 = d["high"].shift(1).rolling(36).max()
+    lo36 = d["low"].shift(1).rolling(36).min()
+    long_a = (
+        atr_ok
+        & (d["close"] > hi36)
+        & (d["ema20_4h"] > d["ema50_4h"])
+        & (d["btc_close_4h"] > d["btc_ema50_4h"])
+        & (d["adx"] >= 20.0)
+        & (vol_ratio >= 1.15)
+    )
+    short_a = (
+        atr_ok
+        & (d["close"] < lo36)
+        & (d["ema20_4h"] < d["ema50_4h"])
+        & (d["btc_close_4h"] < d["btc_ema50_4h"])
+        & (d["adx"] >= 20.0)
+        & (vol_ratio >= 1.15)
+    )
+    d["sig_A"] = np.where(long_a, 1, np.where(short_a, -1, 0))
+    d["score_A"] = (d["adx"] * vol_ratio.clip(upper=5.0)).fillna(0.0)
+
+    # --- СТРАТЕГИЯ B: Чистый 4H Пробой (20 свечей 4H = 80ч) ---
+    is_4h_close = pd.Series(close_times.hour % 4 == 0, index=d.index)
+    long_b = (
+        is_4h_close
+        & (d["close_4h"] > d["hi20_4h"])
+        & (d["ema20_4h"] > d["ema50_4h"])
+        & (d["adx_4h"] >= 18.0)
+        & (d["btc_close_4h"] >= d["btc_ema100_4h"] * 0.98)
+    )
+    short_b = (
+        is_4h_close
+        & (d["close_4h"] < d["lo20_4h"])
+        & (d["ema20_4h"] < d["ema50_4h"])
+        & (d["adx_4h"] >= 18.0)
+        & (d["btc_close_4h"] <= d["btc_ema100_4h"] * 1.02)
+    )
+    d["sig_B"] = np.where(long_b, 1, np.where(short_b, -1, 0))
+    d["score_B"] = (d["adx_4h"] * vol_ratio_4h.clip(upper=5.0)).fillna(0.0)
+
+    # --- СТРАТЕГИЯ C: Откат 1H v2 (починенная v1 + сильная свеча + BTC) ---
     low3 = d["low"].rolling(3).min()
     high3 = d["high"].rolling(3).max()
-    atr_pct = d["atr"] / d["close"].replace(0, np.nan)
-    vol_ratio = d["volume"] / d["vol_sma"].replace(0, np.nan)
-
-    # Фильтр режима рынка: пропускаем боковик и аномальную болтанку
-    regime_ok = (
-        (d["adx"] >= 20.0)
-        & (d["adx_4h"] >= 18.0)
-        & (atr_pct >= 0.003)
-        & (atr_pct <= 0.045)
-        & (vol_ratio >= 0.90)
-    )
-
-    trend_up = (d["ema50_4h"] > d["ema200_4h"]) & (d["close_4h"] > d["ema50_4h"]) & (d["ema50_slope"] > 0)
-    trend_dn = (d["ema50_4h"] < d["ema200_4h"]) & (d["close_4h"] < d["ema50_4h"]) & (d["ema50_slope"] < 0)
-
-    long_sig = (
-        regime_ok & trend_up
+    long_c = (
+        atr_ok
+        & (d["ema50_4h"] > d["ema200_4h"])
+        & (d["close_4h"] > d["ema50_4h"])
+        & (d["btc_ema20_4h"] > d["btc_ema50_4h"])
+        & (d["adx_4h"] >= 22.0)
         & (d["ema20"] > d["ema50"])
-        & (low3 <= d["ema20"] * 1.003)
-        & (d["close"] > d["open"])
+        & (low3 <= d["ema20"])
         & (d["close"] > d["ema20"])
-        & (d["rsi"] >= 42.0) & (d["rsi"] <= 68.0)
+        & (d["close"] > d["open"])
+        & (body_ratio >= 0.45)
+        & (d["rsi"] >= 45.0) & (d["rsi"] <= 66.0)
     )
-    short_sig = (
-        regime_ok & trend_dn
+    short_c = (
+        atr_ok
+        & (d["ema50_4h"] < d["ema200_4h"])
+        & (d["close_4h"] < d["ema50_4h"])
+        & (d["btc_ema20_4h"] < d["btc_ema50_4h"])
+        & (d["adx_4h"] >= 22.0)
         & (d["ema20"] < d["ema50"])
-        & (high3 >= d["ema20"] * 0.997)
-        & (d["close"] < d["open"])
+        & (high3 >= d["ema20"])
         & (d["close"] < d["ema20"])
-        & (d["rsi"] >= 32.0) & (d["rsi"] <= 58.0)
+        & (d["close"] < d["open"])
+        & (body_ratio >= 0.45)
+        & (d["rsi"] >= 34.0) & (d["rsi"] <= 55.0)
     )
+    d["sig_C"] = np.where(long_c, 1, np.where(short_c, -1, 0))
+    d["score_C"] = (d["adx_4h"] * vol_ratio.clip(upper=4.0)).fillna(0.0)
 
-    d["signal"] = np.where(long_sig, 1, np.where(short_sig, -1, 0))
-    d["score"] = (d["adx"] * vol_ratio.clip(upper=5.0)).fillna(0.0)
+    # --- СТРАТЕГИЯ D: Отскок 1H (Bollinger 2.0 + RSI крайности по макротренду) ---
+    touched_dn = (d["low"] <= bb_dn) | (d["low"].shift(1) <= bb_dn.shift(1))
+    touched_up = (d["high"] >= bb_up) | (d["high"].shift(1) >= bb_up.shift(1))
+    rsi_os = (d["rsi"] <= 35.0) | (d["rsi"].shift(1) <= 33.0)
+    rsi_ob = (d["rsi"] >= 65.0) | (d["rsi"].shift(1) >= 67.0)
+    long_d = (
+        atr_ok
+        & (d["close_4h"] > d["ema200_4h"])
+        & (d["btc_close_4h"] > d["btc_ema200_4h"])
+        & (d["adx"] < 32.0)
+        & touched_dn & rsi_os
+        & (d["close"] > d["open"])
+        & (d["close"] > bb_dn)
+    )
+    short_d = (
+        atr_ok
+        & (d["close_4h"] < d["ema200_4h"])
+        & (d["btc_close_4h"] < d["btc_ema200_4h"])
+        & (d["adx"] < 32.0)
+        & touched_up & rsi_ob
+        & (d["close"] < d["open"])
+        & (d["close"] < bb_up)
+    )
+    d["sig_D"] = np.where(long_d, 1, np.where(short_d, -1, 0))
+    d["score_D"] = (50.0 - d["rsi"]).abs().fillna(0.0)
+
     return d
 
 
-def run_simulation(prepared_data, start_ts, end_ts, mode="futures"):
-    allow_short = mode == "futures"
-    fee_side = 0.00055 if mode == "futures" else 0.0010  # 0.11% vs 0.20% на круг
-    max_lev = 3.0 if mode == "futures" else 1.0
+def run_simulation(prepared_data, start_ts, end_ts, cfg, coins_subset=None):
+    coins_list = coins_subset if coins_subset is not None else COINS
+    sig_col = cfg["sig_col"]
+    score_col = cfg["score_col"]
+    atr_col = cfg["atr_col"]
+    sl_mult = cfg["sl_mult"]
+    trail_mult = cfg["trail_mult"]
+    trail_start_r = cfg["trail_start_r"]
+    be_start_r = cfg["be_start_r"]
+    tp_r = cfg["tp_r"]
+    cooldown_h = cfg["cooldown_h"]
+    max_lev = 3.0
 
     lookup = {}
     all_ts_set = set()
-    for coin, df in prepared_data.items():
+    for coin in coins_list:
+        df = prepared_data[coin]
         sub = df.loc[(df.index >= start_ts) & (df.index <= end_ts)]
         if sub.empty:
             continue
         all_ts_set.update(sub.index)
         lookup[coin] = {
-            ts: (o, h, l, c, atr, sig, sc)
-            for ts, o, h, l, c, atr, sig, sc in zip(
+            ts: (h, l, c, atr, sig, sc)
+            for ts, h, l, c, atr, sig, sc in zip(
                 sub.index,
-                sub["open"].to_numpy(),
                 sub["high"].to_numpy(),
                 sub["low"].to_numpy(),
                 sub["close"].to_numpy(),
-                sub["atr"].to_numpy(),
-                sub["signal"].to_numpy(),
-                sub["score"].to_numpy(),
+                sub[atr_col].to_numpy(),
+                sub[sig_col].to_numpy(),
+                sub[score_col].to_numpy(),
             )
         }
 
@@ -266,57 +424,51 @@ def run_simulation(prepared_data, start_ts, end_ts, mode="futures"):
         for coin, rows in lookup.items():
             row = rows.get(ts)
             if row is not None:
-                last_close[coin] = row[3]
+                last_close[coin] = row[2]
 
         # 1. Сопровождение открытых сделок
         for coin in list(positions.keys()):
             row = lookup.get(coin, {}).get(ts)
             if row is None:
                 continue
-            _, high, low, close, atr, _, _ = row
+            high, low, close, atr, _, _ = row
             pos = positions[coin]
             exit_px = None
-            reason = None
 
             if pos["side"] == 1:
                 if low <= pos["sl"]:
                     exit_px = pos["sl"] * (1.0 - SLIPPAGE_SIDE)
-                    reason = "TRAIL/BE" if pos["be_moved"] else "SL"
                 elif high >= pos["tp"]:
                     exit_px = pos["tp"] * (1.0 - SLIPPAGE_SIDE)
-                    reason = "TP"
                 else:
                     pos["peak"] = max(pos["peak"], high)
                     gain_r = (pos["peak"] - pos["entry"]) / pos["r_dist"]
-                    if gain_r >= 1.5 and not pos["be_moved"]:
-                        pos["sl"] = max(pos["sl"], pos["entry"] + 0.15 * pos["r_dist"])
+                    if be_start_r > 0 and gain_r >= be_start_r and not pos["be_moved"]:
+                        pos["sl"] = max(pos["sl"], pos["entry"] + 0.25 * pos["r_dist"])
                         pos["be_moved"] = True
-                    if gain_r >= 2.0 and np.isfinite(atr) and atr > 0:
-                        pos["sl"] = max(pos["sl"], pos["peak"] - 1.8 * atr)
+                    if trail_mult > 0 and gain_r >= trail_start_r and np.isfinite(atr) and atr > 0:
+                        pos["sl"] = max(pos["sl"], pos["peak"] - trail_mult * atr)
             else:
                 if high >= pos["sl"]:
                     exit_px = pos["sl"] * (1.0 + SLIPPAGE_SIDE)
-                    reason = "TRAIL/BE" if pos["be_moved"] else "SL"
                 elif low <= pos["tp"]:
                     exit_px = pos["tp"] * (1.0 + SLIPPAGE_SIDE)
-                    reason = "TP"
                 else:
                     pos["peak"] = min(pos["peak"], low)
                     gain_r = (pos["entry"] - pos["peak"]) / pos["r_dist"]
-                    if gain_r >= 1.5 and not pos["be_moved"]:
-                        pos["sl"] = min(pos["sl"], pos["entry"] - 0.15 * pos["r_dist"])
+                    if be_start_r > 0 and gain_r >= be_start_r and not pos["be_moved"]:
+                        pos["sl"] = min(pos["sl"], pos["entry"] - 0.25 * pos["r_dist"])
                         pos["be_moved"] = True
-                    if gain_r >= 2.0 and np.isfinite(atr) and atr > 0:
-                        pos["sl"] = min(pos["sl"], pos["peak"] + 1.8 * atr)
+                    if trail_mult > 0 and gain_r >= trail_start_r and np.isfinite(atr) and atr > 0:
+                        pos["sl"] = min(pos["sl"], pos["peak"] + trail_mult * atr)
 
             if exit_px is not None:
                 gross = (exit_px - pos["entry"]) * pos["qty"] if pos["side"] == 1 else (pos["entry"] - exit_px) * pos["qty"]
-                exit_fee = exit_px * pos["qty"] * fee_side
-                net_pnl = gross - pos["entry_fee"] - exit_fee
+                net_pnl = gross - pos["entry_fee"] - exit_px * pos["qty"] * FEE_SIDE
                 equity += net_pnl
-                trades.append({"coin": coin, "side": pos["side"], "pnl": net_pnl, "reason": reason})
+                trades.append({"coin": coin, "side": pos["side"], "pnl": net_pnl})
                 del positions[coin]
-                cooldown_until[coin] = ts + pd.Timedelta(hours=COOLDOWN_HOURS)
+                cooldown_until[coin] = ts + pd.Timedelta(hours=cooldown_h)
 
                 if net_pnl < 0:
                     consec_losses += 1
@@ -327,7 +479,7 @@ def run_simulation(prepared_data, start_ts, end_ts, mode="futures"):
                 else:
                     consec_losses = 0
 
-        # 2. Пересчёт просадки и дневного Kill-Switch
+        # 2. Текущая просадка и Kill-Switch
         unrealized = 0.0
         for coin, pos in positions.items():
             px = last_close.get(coin, pos["entry"])
@@ -339,16 +491,17 @@ def run_simulation(prepared_data, start_ts, end_ts, mode="futures"):
             day_start_equity = total_eq
 
         peak_equity = max(peak_equity, total_eq)
-        dd = (peak_equity - total_eq) / peak_equity * 100.0
-        max_dd = max(max_dd, dd)
+        cur_dd = (peak_equity - total_eq) / peak_equity * 100.0
+        max_dd = max(max_dd, cur_dd)
 
         if day_start_equity > 0 and (total_eq - day_start_equity) / day_start_equity <= KILL_DAILY_DD:
             if pause_until is None or ts >= pause_until:
                 pause_until = ts + pd.Timedelta(hours=KILL_PAUSE_HOURS)
                 kill_triggers += 1
 
-        # 3. Новые входы (максимум MAX_OPEN_POSITIONS, берём самые сильные сигналы)
+        # 3. Новые входы (авто-тормоз риска при просадке > 10%)
         if len(positions) < MAX_OPEN_POSITIONS and (pause_until is None or ts >= pause_until) and equity > 50.0:
+            eff_risk = RISK_PER_TRADE * 0.5 if cur_dd >= 10.0 else RISK_PER_TRADE
             candidates = []
             for coin, rows in lookup.items():
                 if coin in positions:
@@ -359,10 +512,8 @@ def run_simulation(prepared_data, start_ts, end_ts, mode="futures"):
                 row = rows.get(ts)
                 if row is None:
                     continue
-                _, _, _, close, atr, sig, sc = row
-                if sig == 0 or (sig == -1 and not allow_short):
-                    continue
-                if not np.isfinite(atr) or atr <= 0 or close <= 0:
+                _, _, close, atr, sig, sc = row
+                if sig == 0 or not np.isfinite(atr) or atr <= 0 or close <= 0:
                     continue
                 candidates.append((sc, coin, int(sig), close, atr))
 
@@ -370,63 +521,58 @@ def run_simulation(prepared_data, start_ts, end_ts, mode="futures"):
             free_slots = MAX_OPEN_POSITIONS - len(positions)
             for _, coin, side, close, atr in candidates[:free_slots]:
                 entry_px = close * (1.0 + SLIPPAGE_SIDE) if side == 1 else close * (1.0 - SLIPPAGE_SIDE)
-                r_dist = 2.0 * atr
-                risk_usd = equity * RISK_PER_TRADE
-                qty = risk_usd / r_dist
+                r_dist = sl_mult * atr
+                qty = (equity * eff_risk) / r_dist
                 max_notional = equity * max_lev / MAX_OPEN_POSITIONS
                 if qty * entry_px > max_notional:
                     qty = max_notional / entry_px
                 if qty <= 0:
                     continue
-                entry_fee = entry_px * qty * fee_side
+                entry_fee = entry_px * qty * FEE_SIDE
                 positions[coin] = {
                     "side": side,
                     "entry": entry_px,
                     "qty": qty,
                     "r_dist": r_dist,
                     "sl": entry_px - r_dist if side == 1 else entry_px + r_dist,
-                    "tp": entry_px + 5.0 * r_dist if side == 1 else entry_px - 5.0 * r_dist,
+                    "tp": entry_px + tp_r * r_dist if side == 1 else entry_px - tp_r * r_dist,
                     "peak": entry_px,
                     "be_moved": False,
                     "entry_fee": entry_fee,
                 }
 
-    # Закрываем остаток позиций по последней цене
+    # Закрываем остаток в конце периода
     for coin, pos in list(positions.items()):
         px = last_close.get(coin, pos["entry"])
         exit_px = px * (1.0 - SLIPPAGE_SIDE) if pos["side"] == 1 else px * (1.0 + SLIPPAGE_SIDE)
         gross = (exit_px - pos["entry"]) * pos["qty"] if pos["side"] == 1 else (pos["entry"] - exit_px) * pos["qty"]
-        net_pnl = gross - pos["entry_fee"] - exit_px * pos["qty"] * fee_side
+        net_pnl = gross - pos["entry_fee"] - exit_px * pos["qty"] * FEE_SIDE
         equity += net_pnl
-        trades.append({"coin": coin, "side": pos["side"], "pnl": net_pnl, "reason": "END"})
+        trades.append({"coin": coin, "side": pos["side"], "pnl": net_pnl})
 
-    return summarize(trades, equity, max_dd, kill_triggers)
+    return summarize(trades, equity, max_dd, kill_triggers, coins_list)
 
 
-def summarize(trades, final_equity, max_dd, kill_triggers):
+def summarize(trades, final_equity, max_dd, kill_triggers, coins_list):
     n = len(trades)
     ret_pct = (final_equity - INITIAL_EQUITY) / INITIAL_EQUITY * 100.0
     wins = [t["pnl"] for t in trades if t["pnl"] > 0]
     losses = [t["pnl"] for t in trades if t["pnl"] <= 0]
-    winrate = (len(wins) / n * 100.0) if n > 0 else 0.0
-    gross_p = sum(wins)
-    gross_l = abs(sum(losses))
-    pf = (gross_p / gross_l) if gross_l > 0 else (99.9 if gross_p > 0 else 0.0)
-    avg_win = (gross_p / len(wins)) if wins else 0.0
-    avg_loss = (gross_l / len(losses)) if losses else 0.0
-    avg_rr = (avg_win / avg_loss) if avg_loss > 0 else 0.0
-
+    wr = (len(wins) / n * 100.0) if n > 0 else 0.0
+    gp = sum(wins)
+    gl = abs(sum(losses))
+    pf = (gp / gl) if gl > 0 else (99.9 if gp > 0 else 0.0)
+    avg_rr = ((gp / len(wins)) / (gl / len(losses))) if wins and losses else 0.0
     longs = [t["pnl"] for t in trades if t["side"] == 1]
     shorts = [t["pnl"] for t in trades if t["side"] == -1]
 
     per_coin = {}
-    for coin in COINS:
+    for coin in coins_list:
         ct = [t["pnl"] for t in trades if t["coin"] == coin]
         cw = [p for p in ct if p > 0]
         cl = [p for p in ct if p <= 0]
-        gp = sum(cw)
-        gl = abs(sum(cl))
-        cpf = (gp / gl) if gl > 0 else (99.9 if gp > 0 else 0.0)
+        cgp, cgl = sum(cw), abs(sum(cl))
+        cpf = (cgp / cgl) if cgl > 0 else (99.9 if cgp > 0 else 0.0)
         per_coin[coin] = {
             "n": len(ct),
             "wr": (len(cw) / len(ct) * 100.0) if ct else 0.0,
@@ -439,7 +585,7 @@ def summarize(trades, final_equity, max_dd, kill_triggers):
         "final_eq": final_equity,
         "max_dd": max_dd,
         "n": n,
-        "winrate": winrate,
+        "wr": wr,
         "pf": pf,
         "avg_rr": avg_rr,
         "kill": kill_triggers,
@@ -451,27 +597,21 @@ def summarize(trades, final_equity, max_dd, kill_triggers):
     }
 
 
+def rank_score(full, h1, h2):
+    both_pos = 15.0 if (h1["ret_pct"] > 0 and h2["ret_pct"] > 0) else -10.0
+    return full["ret_pct"] + (full["pf"] - 1.0) * 30.0 - full["max_dd"] * 0.7 + both_pos
+
+
 def send_telegram(text):
     token = os.environ.get("TG_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TG_CHAT_ID", "").strip()
     if not token or not chat_id:
-        print("[WARN] TG_BOT_TOKEN или TG_CHAT_ID не заданы, печатаю только в лог.")
+        print("[WARN] Нет секретов TG")
         return
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    chunks = [text[i:i + 3800] for i in range(0, len(text), 3800)]
-    for ch in chunks:
-        r = requests.post(url, json={"chat_id": chat_id, "text": ch}, timeout=20)
+    for i in range(0, len(text), 3800):
+        r = requests.post(url, json={"chat_id": chat_id, "text": text[i:i + 3800]}, timeout=20)
         print(f"[TG] status={r.status_code}")
-        if r.status_code != 200:
-            print(f"[TG ERROR] {r.text}")
-
-
-def verdict_label(full_res, h1_res, h2_res):
-    if full_res["ret_pct"] >= 15 and full_res["pf"] >= 1.3 and h1_res["ret_pct"] > 0 and h2_res["ret_pct"] > 0 and full_res["max_dd"] <= 20:
-        return "🟢 ХОРОШО: уверенный плюс в обоих полугодиях! Отсеиваем слабые монеты и идём в Paper Trading."
-    if full_res["ret_pct"] > 0 and full_res["pf"] >= 1.05:
-        return "🟡 СРЕДНЕ: есть плюс, но нужна докрутка параметров и отсев слабых монет."
-    return "🔴 СЛАБО / МИНУС: в таком виде не запускаем — докручиваем логику входа."
 
 
 def main():
@@ -484,62 +624,67 @@ def main():
     start_ms = int(fetch_start.timestamp() * 1000)
     end_ms = int(now_utc.timestamp() * 1000)
 
-    print("Скачиваю 12 месяцев 1H-свечей по 8 парам...")
-    prepared = {}
+    print("Скачиваю 12 месяцев 1H-свечей (8 пар)...")
+    raw_map = {}
     for coin in COINS:
         print(f" -> {coin}")
-        raw = download_coin(coin, start_ms, end_ms)
-        prepared[coin] = prepare_indicators(raw)
+        raw_map[coin] = download_coin(coin, start_ms, end_ms)
 
-    fut_full = run_simulation(prepared, test_start, test_end, mode="futures")
-    fut_h1 = run_simulation(prepared, test_start, mid_ts, mode="futures")
-    fut_h2 = run_simulation(prepared, mid_ts, test_end, mode="futures")
+    btc_4h = build_btc_regime(raw_map["BTCUSDT"])
+    prepared = {coin: prepare_indicators(raw_map[coin], btc_4h) for coin in COINS}
 
-    spot_full = run_simulation(prepared, test_start, test_end, mode="spot")
-    spot_h1 = run_simulation(prepared, test_start, mid_ts, mode="spot")
-    spot_h2 = run_simulation(prepared, mid_ts, test_end, mode="spot")
+    results = []
+    for cfg in STRATEGIES:
+        full = run_simulation(prepared, test_start, test_end, cfg)
+        h1 = run_simulation(prepared, test_start, mid_ts, cfg)
+        h2 = run_simulation(prepared, mid_ts, test_end, cfg)
+        sc = rank_score(full, h1, h2)
+        results.append((sc, cfg, full, h1, h2))
 
-    v_text = verdict_label(fut_full, fut_h1, fut_h2)
+    results.sort(reverse=True, key=lambda x: x[0])
 
     lines = [
-        "📊 БЭКТЕСТ CRYPTO-BOT (12 МЕСЯЦЕВ, 1H + 4H)",
-        f"Источник свечей: {DATA_SOURCE_USED}",
+        "⚔️ АРЕНА 4 СТРАТЕГИЙ (12 МЕС, ФЬЮЧЕРСЫ BYBIT)",
+        f"Данные: {DATA_SOURCE_USED}",
         f"Период: {test_start.strftime('%Y-%m-%d')} -> {test_end.strftime('%Y-%m-%d')}",
-        f"Депозит: $1000 | Риск: 1% | Макс. позиций: {MAX_OPEN_POSITIONS}",
+        "Риск: 1% (0.5% при DD>10%) | Макс. позиций: 2 | Комиссия: 0.11%",
         "",
-        f"ВЕРДИКТ (ФЬЮЧЕРСЫ): {v_text}",
-        "",
-        "═══ 1. ФЬЮЧЕРСЫ (Лонг + Шорт, комиссия 0.11%) ═══",
-        f"• Итог 12 мес: {fut_full['ret_pct']:+.2f}% (${fut_full['final_eq']:.0f})",
-        f"• Макс. просадка: -{fut_full['max_dd']:.2f}%",
-        f"• Profit Factor: {fut_full['pf']:.2f} | Avg R:R: 1:{fut_full['avg_rr']:.2f}",
-        f"• Сделок: {fut_full['n']} (~{fut_full['n']/365:.2f}/день) | Винрейт: {fut_full['winrate']:.1f}%",
-        f"• Лонги: {fut_full['long_n']} (${fut_full['long_pnl']:+.1f}) | Шорты: {fut_full['short_n']} (${fut_full['short_pnl']:+.1f})",
-        f"• Kill-Switch срабатывал: {fut_full['kill']} раз",
-        f"• 1-е полугодие: {fut_h1['ret_pct']:+.2f}% (PF {fut_h1['pf']:.2f}, DD -{fut_h1['max_dd']:.1f}%)",
-        f"• 2-е полугодие: {fut_h2['ret_pct']:+.2f}% (PF {fut_h2['pf']:.2f}, DD -{fut_h2['max_dd']:.1f}%)",
-        "",
-        "═══ 2. СПОТ (Только Лонг, комиссия 0.20%) ═══",
-        f"• Итог 12 мес: {spot_full['ret_pct']:+.2f}% (${spot_full['final_eq']:.0f})",
-        f"• Макс. просадка: -{spot_full['max_dd']:.2f}%",
-        f"• Profit Factor: {spot_full['pf']:.2f} | Сделок: {spot_full['n']} | Винрейт: {spot_full['winrate']:.1f}%",
-        f"• 1-е полугодие: {spot_h1['ret_pct']:+.2f}% | 2-е полугодие: {spot_h2['ret_pct']:+.2f}%",
-        "",
-        "═══ РАЗБОР ПО 8 МОНЕТАМ (ФЬЮЧЕРСЫ) ═══",
     ]
 
-    sorted_coins = sorted(fut_full["per_coin"].items(), key=lambda x: x[1]["pnl"], reverse=True)
-    for coin, st in sorted_coins:
-        if st["pnl"] > 20 and st["pf"] >= 1.25:
-            mark = "✅"
-        elif st["pnl"] >= 0:
-            mark = "⚠️"
+    for idx, (_, cfg, full, h1, h2) in enumerate(results, 1):
+        if full["ret_pct"] >= 15 and full["pf"] >= 1.3 and h1["ret_pct"] > 0 and h2["ret_pct"] > 0 and full["max_dd"] <= 20:
+            badge = "🟢"
+        elif full["ret_pct"] > 0 and full["pf"] >= 1.05:
+            badge = "🟡"
         else:
-            mark = "❌"
-        short_name = coin.replace("USDT", "")
-        lines.append(
-            f"{mark} {short_name}: ${st['pnl']:+.1f} | PF {st['pf']:.2f} | {st['n']} сд. | WR {st['wr']:.0f}%"
-        )
+            badge = "🔴"
+        lines.extend([
+            f"{idx}) {badge} {cfg['name']}",
+            f"• 12 мес: {full['ret_pct']:+.2f}% (${full['final_eq']:.0f}) | DD: -{full['max_dd']:.1f}%",
+            f"• PF: {full['pf']:.2f} | R:R 1:{full['avg_rr']:.2f} | Сделок: {full['n']} | WR: {full['wr']:.1f}%",
+            f"• 1-е полуг: {h1['ret_pct']:+.1f}% (PF {h1['pf']:.2f}) | 2-е: {h2['ret_pct']:+.1f}% (PF {h2['pf']:.2f})",
+            f"• Лонг: {full['long_n']} (${full['long_pnl']:+.0f}) | Шорт: {full['short_n']} (${full['short_pnl']:+.0f}) | KS: {full['kill']}",
+            "",
+        ])
+
+    # Разбор лидера по монетам + честный OOS-тест отбора монет
+    _, best_cfg, best_full, best_h1, _ = results[0]
+    lines.append(f"🏆 МОНЕТЫ ЛИДЕРА ({best_cfg['id']}):")
+    for coin, st in sorted(best_full["per_coin"].items(), key=lambda x: x[1]["pnl"], reverse=True):
+        mark = "✅" if (st["pnl"] > 15 and st["pf"] >= 1.2) else ("⚠️" if st["pnl"] >= 0 else "❌")
+        lines.append(f"{mark} {coin.replace('USDT','')}: ${st['pnl']:+.1f} | PF {st['pf']:.2f} | {st['n']} сд. | WR {st['wr']:.0f}%")
+
+    # Честный тест без подгонки: отбираем прибыльные монеты в 1-м полугодии и проверяем их вслепую во 2-м
+    h1_winners = [c for c, st in best_h1["per_coin"].items() if st["pnl"] > 0]
+    if len(h1_winners) >= 2:
+        oos_h2 = run_simulation(prepared, mid_ts, test_end, best_cfg, coins_subset=h1_winners)
+        short_names = ",".join(c.replace("USDT", "") for c in h1_winners)
+        lines.extend([
+            "",
+            f"🧪 ЧЕСТНЫЙ OOS-ОТБОР (победители H1 -> тест в H2):",
+            f"Монеты из H1: {short_names}",
+            f"Итог во 2-м полугодии: {oos_h2['ret_pct']:+.2f}% | PF {oos_h2['pf']:.2f} | DD -{oos_h2['max_dd']:.1f}%",
+        ])
 
     report = "\n".join(lines)
     print(report)
